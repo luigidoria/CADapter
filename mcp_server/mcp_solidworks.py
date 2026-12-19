@@ -53,6 +53,15 @@ def _on_com_thread(fn, *args, **kwargs):
     return _com_pool.submit(runner).result()
 
 
+# COM HRESULTs indicating the SolidWorks process or RPC channel is gone.
+# (Deliberately excludes RPC_E_CALL_REJECTED = -2147418111, which means busy.)
+_RPC_DISCONNECT_HRESULTS = frozenset({
+    -2147023174,  # 0x800706BA RPC_S_SERVER_UNAVAILABLE
+    -2147023170,  # 0x800706BE RPC_S_CALL_FAILED
+    -2147417848,  # 0x80010108 RPC_E_DISCONNECTED
+})
+
+
 def _run_com_tool(impl, *args, **kwargs) -> str:
     """Run impl on the COM thread and serialize the returned dict as JSON.
     A com_error becomes a RuntimeError with a readable message; other exceptions
@@ -60,6 +69,8 @@ def _run_com_tool(impl, *args, **kwargs) -> str:
     try:
         result = _on_com_thread(impl, *args, **kwargs)
     except pythoncom.com_error as exc:
+        if exc.args and exc.args[0] in _RPC_DISCONNECT_HRESULTS:
+            _on_com_thread(_reset_connections)
         raise RuntimeError(_format_com_error(exc)) from None
     return json.dumps(result, ensure_ascii=False, indent=2)
 
@@ -377,21 +388,33 @@ def _get_catalog():
     return _catalog
 
 
-def _connect_curated():
-    """`C.connect()` once per process, ON THE COM THREAD.
+def _connect_curated(launch: bool = True):
+    """Ensure the curated early-bound layer is connected, ON THE COM THREAD.
 
     The curated layer uses early binding and has its own connection (it ATTACHES to a
-    running SW or LAUNCHES one). It does not replace `_get_app()` of the generic tools:
-    the two coexist in the same process, and that is why a handle created by a curated
-    verb works as a `target` in a following sw_call -- both are COM objects with
-    `_oleobj_`.
+    running SW or, when launch=True, LAUNCHES one). It does not replace `_get_app()`
+    of the generic tools: the two coexist in the same process, and that is why a
+    handle created by a curated verb works as a `target` in a following sw_call --
+    both are COM objects with `_oleobj_`.
     """
     global _curated_connected
-    if not _curated_connected:
+    if _ROOT not in sys.path:
         sys.path.insert(0, _ROOT)
-        from solidworks import sw_com as C
-        C.connect()
+    from solidworks import sw_com as C
+    if not _curated_connected or not C.is_connected():
+        C.connect(launch=launch)
         _curated_connected = True
+
+
+def _reset_connections():
+    """Drop cached COM state for both the generic and curated layers (COM thread)."""
+    global _app, _curated_connected
+    _app = None
+    _curated_connected = False
+    _handles.clear()
+    sw_com = sys.modules.get("solidworks.sw_com")
+    if sw_com is not None:
+        sw_com.disconnect()
 
 
 def _resolve_deep(val):
@@ -594,17 +617,21 @@ def _sw_run_macro_impl(macro_path, sub_name):
 @mcp.tool()
 def sw_reconnect() -> str:
     """
-    Rebuild the COM link with SolidWorks (clears the cached app and the handles).
-    Use it after SW wedges or disconnects.
+    Rebuild the COM link with SolidWorks (resets both the generic and curated
+    connections and clears stored handles). Use it after SW wedges or disconnects.
     """
     return _run_com_tool(_sw_reconnect_impl)
 
 
 def _sw_reconnect_impl():
-    global _app
-    _app = None
-    _handles.clear()
+    sw_com = sys.modules.get("solidworks.sw_com")
+    was_curated = _curated_connected or (
+        sw_com is not None and sw_com.is_connected()
+    )
+    _reset_connections()
     app = _get_app()
+    if was_curated:
+        _connect_curated(launch=False)
     return {"status": "ok", "revision": str(app.RevisionNumber)}
 
 
