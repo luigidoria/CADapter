@@ -886,24 +886,147 @@ def cylinder_axis_world(comp, radius_mm):
     return (pw[0] * 1000, pw[1] * 1000, pw[2] * 1000), (vw[0], vw[1], vw[2])
 
 
-def sweep_collision_angle(comp, axis_point_mm, axis_dir, *, step=15, amax=170):
+def _rotation_angle_deg(arr_a, arr_b) -> float:
+    """Geodesic angle (degrees, 0..180) between the 3x3 rotation parts of two
+    IMathTransform.ArrayData sequences."""
+    # tr(R_b @ R_a^T) = sum_{k=0..8} R_a[k] * R_b[k] = 1 + 2 * cos(theta),
+    # invariant to row-major vs column-major storage.
+    trace = sum(float(arr_a[i]) * float(arr_b[i]) for i in range(9))
+    cos_theta = max(-1.0, min(1.0, (trace - 1.0) * 0.5))
+    return math.degrees(math.acos(cos_theta))
+
+
+def _sweep_angles(step: float, amax: float) -> list:
+    """Generate monotonically increasing sweep angles ending at `amax`."""
+    angles = []
+    k = 1
+    while True:
+        a = k * step
+        if a >= amax - 1e-9:
+            angles.append(float(amax))
+            break
+        angles.append(float(a))
+        k += 1
+    return angles
+
+
+def _clean_angle(angle_deg: float):
+    """Format an angle cleanly: exact int when integral, otherwise rounded to 2 dp."""
+    rounded = round(float(angle_deg), 2)
+    return int(round(rounded)) if abs(rounded - round(rounded)) < 1e-6 else rounded
+
+
+def _apply_rotation_step(comp, base, base_arr, axis_point_mm, axis_dir,
+                         angle_deg: float, tol_deg: float) -> float:
+    """Rotate `comp` by `angle_deg` from `base`, verify the solver moved it, and return
+    the measured rotation angle from `base` (degrees)."""
+    newxf = C.cast(_rot_transform(axis_point_mm, axis_dir, angle_deg).Multiply(base),
+                   "IMathTransform")
+    target_arr = list(newxf.ArrayData)
+    solved = comp.SetTransformAndSolve(newxf)
+    _md().EditRebuild3()
+    actual_arr = list(C.cast(comp.Transform2, "IMathTransform").ArrayData)
+    actual_deg = _rotation_angle_deg(base_arr, actual_arr)
+    err_deg = _rotation_angle_deg(target_arr, actual_arr)
+    if solved is False or err_deg > tol_deg:
+        raise RuntimeError(
+            f"sweep_collision_angle: '{comp.Name2}' failed to rotate to "
+            f"{angle_deg:g} deg (SetTransformAndSolve={solved!r}, "
+            f"actual={actual_deg:.2f} deg, error={err_deg:.2f} deg > "
+            f"tol={tol_deg:g} deg). Mates may lock this rotation or the rotation "
+            f"axis may not match the joint (check asm.free_dof and asm.mates)."
+        )
+    return actual_deg
+
+
+def sweep_collision_angle(
+    comp,
+    axis_point_mm,
+    axis_dir,
+    *,
+    step: float = 5.0,
+    amax: float = 170.0,
+    refine_deg: float = 1.0,
+    angle_tol_deg: float = 0.5,
+):
     """Rotate `comp` about the axis (axis_point_mm, axis_dir) via SetTransformAndSolve --
-    WITHOUT creating mates -- and find the 1st angle with material interference. Restores
-    the pose at the end. Returns (largest_ok_angle, collision_angle|None). Robust: it does
-    not pile up over-defined angle mates (unlike creating/deleting rigid mates on an
-    already constrained part). `comp` = the component or its instance name."""
+    WITHOUT creating mates -- and find the 1st angle with material interference. Verifies
+    that the solver accepts each move and that `Transform2` actually reaches the requested
+    angle (raising RuntimeError instead of falsely reporting no collision when the part
+    does not rotate), refines the first collision interval by binary search down to
+    `refine_deg`, and always restores the original pose. Returns
+    (largest_ok_angle, collision_angle|None). Robust: it does not pile up over-defined
+    angle mates (unlike creating/deleting rigid mates on an already constrained part).
+    `comp` = the component or its instance name."""
+    step = float(step)
+    amax = float(amax)
+    refine_deg = float(refine_deg)
+    angle_tol_deg = float(angle_tol_deg)
+    if step <= 0:
+        raise ValueError(f"sweep_collision_angle: step must be > 0, got {step:g}.")
+    if amax <= 0:
+        raise ValueError(f"sweep_collision_angle: amax must be > 0, got {amax:g}.")
+    if refine_deg < 0:
+        raise ValueError(
+            f"sweep_collision_angle: refine_deg must be >= 0, got {refine_deg:g}."
+        )
+    if angle_tol_deg <= 0:
+        raise ValueError(
+            f"sweep_collision_angle: angle_tol_deg must be > 0, got {angle_tol_deg:g}."
+        )
+    if axis_dir is None or len(axis_dir) != 3 or math.sqrt(
+        sum(float(v) * float(v) for v in axis_dir)
+    ) < 1e-12:
+        raise ValueError(
+            f"sweep_collision_angle: axis_dir must be a non-zero 3D vector, got {axis_dir!r}."
+        )
+
     comp = _component(comp)
+    if comp.IsFixed():
+        raise RuntimeError(
+            f"sweep_collision_angle: '{comp.Name2}' is fixed and cannot rotate. "
+            "Release it first (asm.float_) if it should move."
+        )
+
     base = C.cast(comp.Transform2, "IMathTransform")
     base_arr = list(base.ArrayData)
-    last_ok, hit = 0, None
-    for a in range(step, amax + 1, step):
-        newxf = C.cast(_rot_transform(axis_point_mm, axis_dir, a).Multiply(base), "IMathTransform")
-        comp.SetTransformAndSolve(newxf); _md().EditRebuild3()
-        if interferences():
-            hit = a; break
-        last_ok = a
-    comp.SetTransformAndSolve(_make_transform(base_arr)); _md().EditRebuild3()   # restore
-    return last_ok, hit
+    tol_deg = min(angle_tol_deg, step * 0.4)
+    last_ok = 0.0
+    hit = None
+    restored_from_error = False
+    try:
+        for a in _sweep_angles(step, amax):
+            _apply_rotation_step(comp, base, base_arr, axis_point_mm, axis_dir, a, tol_deg)
+            if interferences():
+                hit = a
+                break
+            last_ok = a
+
+        if hit is not None and refine_deg > 0:
+            lo, hi = last_ok, hit
+            while hi - lo > refine_deg:
+                mid = 0.5 * (lo + hi)
+                mid_tol = min(tol_deg, 0.4 * (hi - lo))
+                _apply_rotation_step(
+                    comp, base, base_arr, axis_point_mm, axis_dir, mid, mid_tol
+                )
+                if interferences():
+                    hi = mid
+                else:
+                    lo = mid
+            last_ok, hit = lo, hi
+
+        return _clean_angle(last_ok), (None if hit is None else _clean_angle(hit))
+    except Exception:
+        restored_from_error = True
+        raise
+    finally:
+        try:
+            comp.SetTransformAndSolve(_make_transform(base_arr))
+            _md().EditRebuild3()
+        except Exception:
+            if not restored_from_error:
+                raise
 
 
 def interferences(*, coincidence_counts=False):
