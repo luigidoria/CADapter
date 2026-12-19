@@ -122,6 +122,7 @@ def connect(launch: bool = True, visible: bool = True, timeout: float = 120.0):
     are not restored. (Restoring them needs a disconnect/lifecycle hook; left for a
     release decision rather than changed before the version regression.)"""
     global _MOD, _APP
+    _APP = None
     pythoncom.CoInitialize()
     major, minor = _typelib_version()
     _MOD = win32.gencache.EnsureModule(SW_TLB, 0, major, minor)
@@ -180,6 +181,23 @@ def app():
     return _APP
 
 
+def is_connected() -> bool:
+    """Return True if a cached ISldWorks handle is currently held."""
+    return _APP is not None
+
+
+def disconnect() -> None:
+    """Drop the cached ISldWorks handle so the next app()/connect() attaches fresh."""
+    global _APP
+    _APP = None
+
+
+def reconnect(launch: bool = False, visible: bool = True, timeout: float = 120.0):
+    """Drop the cached ISldWorks handle and attach to SolidWorks again."""
+    disconnect()
+    return connect(launch=launch, visible=visible, timeout=timeout)
+
+
 def _clear_journal():
     """Remove the SW journal (avoids the journal-recovery prompt on relaunch).
 
@@ -209,12 +227,11 @@ def restart(visible: bool = True):
     of their documents, and `_clear_journal()` deletes the recovery journals of every
     installed version. Prefer `sw.ExitApp()` while SW still answers (clean shutdown,
     no dialog)."""
-    global _APP
     subprocess.run(["taskkill", "/F", "/IM", "SLDWORKS.exe"],
                    capture_output=True, text=True)
     time.sleep(4.0)
     _clear_journal()
-    _APP = None
+    disconnect()
     return connect(launch=True, visible=visible)
 
 
